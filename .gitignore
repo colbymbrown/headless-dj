@@ -2,3 +2,14 @@
 # gene pool state (votes/plays/evolution) is runtime data, not code;
 # keep it local so the cron's reset --hard doesn't wipe votes.
 gene_pool.json
+
+# runtime state + generated media (never commit: GBs)
+__pycache__/
+*.pyc
+.gpu-load.lock
+.llm-swap.lock
+mixes/
+loops/
+models/
+artifacts/
+favorites.json

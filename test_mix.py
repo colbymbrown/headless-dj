@@ -22,6 +22,29 @@ def test_assemble_length():
     assert len(out) == n * loop_len - (n - 1) * taper
 
 
+def test_band_limit_has_no_hidden_shelf():
+    """band_limit() must not secretly shelf: the old 5 kHz / -2.5 dB default
+    was applied per slot by _seal and compounded into mid-range clumping."""
+    import types
+    import dj
+    rng = np.random.default_rng(0)
+    y = rng.normal(0, 0.1, (mix.SR // 2, 2)).astype(np.float32)
+    assert np.allclose(mix.band_limit(y, mix.SR, low_hz=None, high_hz=None), y)
+    default_args = types.SimpleNamespace(highcut=None, shelf_hz=8000.0,
+                                         shelf_db=0.0)
+    assert np.allclose(dj._generation_band_limit(y, default_args), y)
+    # Explicit negative shelf remains opt-in (and _generation_band_limit uses it)
+    shelf_args = types.SimpleNamespace(highcut=None, shelf_hz=8000.0,
+                                       shelf_db=-6.0)
+    shelved = dj._generation_band_limit(y, shelf_args)
+    from scipy.signal import butter, sosfiltfilt
+    hp = butter(4, 8000 / (mix.SR / 2), btype="high", output="sos")
+    hi_in = sosfiltfilt(hp, y, axis=0)
+    hi_out = sosfiltfilt(hp, shelved, axis=0)
+    drop_db = 10 * np.log10((hi_out ** 2).mean() / (hi_in ** 2).mean())
+    assert drop_db < -3.0, drop_db
+
+
 def test_high_band_level_is_flat_through_blend():
     """Equal-power crossfade: uncorrelated material must not dip in level."""
     from scipy.signal import butter, sosfilt
@@ -161,6 +184,30 @@ def test_silence_fallback_tiles_shortest_clean_prefix():
     # (a fully-silent loop never reaches tiling: kick_grid raises first)
 
 
+def test_dip_fallback_tiles_tail_dip_but_not_head_dip():
+    """A dip in the second half tiles away (clean 4-bar prefix repeated);
+    a dip inside the first half survives every prefix, so the loop comes
+    back untiled for the caller's gate to reject."""
+    bars = 8
+    raw = _click_loop(126.0, bars, accent=3.0)
+    rng = np.random.default_rng(1)
+    raw = raw + rng.normal(0, 0.05, raw.shape).astype(np.float32)
+    tail = raw.copy()
+    bar4 = mix.bars_to_samples(4, 126.0)          # start of bar 5
+    tail[bar4 + mix.SR: bar4 + mix.SR + int(0.6 * mix.SR)] *= 1e-4
+    loop, info = mix.prepare_loop(tail, mix.SR, 126.0, bars,
+                                  max_silence=0.2, max_dip=0.5)
+    assert info["tiled_bars"] == 4, info
+    assert mix.longest_dip(loop, mix.SR) <= 0.5
+    head = raw.copy()                             # dip inside bar 2
+    head[mix.bars_to_samples(1, 126.0) + mix.SR:
+         mix.bars_to_samples(1, 126.0) + mix.SR + int(0.6 * mix.SR)] *= 1e-4
+    loop, info = mix.prepare_loop(head, mix.SR, 126.0, bars,
+                                  max_silence=0.2, max_dip=0.5)
+    assert info["tiled_bars"] is None, info       # tiling can't fix it
+    assert mix.longest_dip(loop, mix.SR) > 0.5    # gate must reject it
+
+
 def _assert_peak_on_beat(loop, bpm):
     """First-beat energy peak within 0.1 beat of the loop start (i.e. the
     trim landed on the kick, not half a beat off on an off-beat bass stab)."""
@@ -218,9 +265,215 @@ def test_end_to_end_mix_from_synthetic_loops():
     assert min(rms) > 0.02, min(rms)
 
 
+def test_longest_dip_finds_in_bar_breakdown():
+    """A 1.5s dip inside two half-filled bars is measured at ~1.5s even though
+    neither bar is dead and the overall silence fraction stays low."""
+    sr = mix.SR
+    rng = np.random.default_rng(1)
+    y = rng.normal(0, 0.1, (15 * sr // 2 * 2, 2)).astype(np.float32)
+    y[10 * sr:11 * sr + sr // 2] *= 0.001  # 1.5s dip
+    dip = mix.longest_dip(y, sr)
+    assert 1.4 <= dip <= 1.6, dip
+    assert not mix.has_dead_bar(y, sr, 126.0)  # per-bar gate alone misses it
+    assert mix.silence_fraction(y, sr) < 0.2   # silence gate alone misses it
+
+
+def test_has_dead_bar_catches_decayed_tail():
+    """One model-decayed dead bar (12.5% of the loop) is flagged even though
+    silence_fraction would pass it; an all-dead loop is left to the silence
+    gate, and uniformly quiet bars are not flagged."""
+    bpm, n = 126.0, mix.bars_to_samples(1, 126.0)
+    rng = np.random.default_rng(0)
+    healthy = rng.normal(0, 0.1, (8 * n, 2)).astype(np.float32)
+    assert not mix.has_dead_bar(healthy, mix.SR, bpm)
+    dead_tail = healthy.copy()
+    dead_tail[-n:] *= 0.01  # decayed last bar: rms ratio ~0.01 << 0.35
+    assert mix.has_dead_bar(dead_tail, mix.SR, bpm)
+    assert not mix.has_dead_bar(healthy * 0.001, mix.SR, bpm)  # all quiet
+
+
+def test_inpaint_crop_keeps_middle_bars():
+    """The circular inpaint crop drops the anchor bars at both ends, keeping
+    exactly the middle 8 bars aligned to the bar grid even when the model's
+    output length is hop-rounded away from exactly 12 bars."""
+    n = mix.bars_to_samples(1, 126.0)
+    for total in (12 * n, 12 * n + 511, 12 * n - 511):  # incl. hop-rounding
+        wav = np.repeat(np.arange(12)[:, None, None] + 1.0, n, axis=1)
+        wav = wav.reshape(-1, 2)[:total]
+        y = mix.inpaint_crop(wav, total_bars=12, anchor_bars=2)
+        # every sample in the crop belongs to bars 2..9 (0-indexed), i.e. the
+        # heard loop, not the anchors
+        vals = np.unique(y[:, 0].astype(int))
+        assert vals.min() >= 3 and vals.max() <= 10, (total, vals)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
             fn()
             print(f"ok  {name}")
     print("\nall checks passed")
+
+def test_best_loop_window_picks_loud_loop_over_silent_tail():
+    """The scan finds the loud gate-passing loop and never enters the silent
+    fade-out tail (which would poison an img2img chain)."""
+    import os
+    import tempfile
+    import soundfile as sf
+    bpm = 126.0
+    sr = mix.SR
+    bar = mix.bars_to_samples(1, bpm)
+    beat = int(60.0 / bpm * sr)
+    t = np.arange(beat) / sr
+    kick = np.exp(-t * 30) * np.sin(2 * np.pi * 90 * t)   # decaying kick
+    body = np.zeros((8 * bar, 2))
+    for i in range(0, len(body), beat):                   # 4-on-the-floor
+        body[i:i + beat] += kick[:, None]
+    wav = np.concatenate([body, np.zeros((6 * bar, 2))])  # ends silent
+    with tempfile.NamedTemporaryFile(suffix=".flac", delete=False) as f:
+        path = f.name
+    sf.write(path, wav, sr)
+    try:
+        hit = mix.best_loop_window(path, bpm)
+        assert hit is not None
+        loop, start_s, rms = hit
+        assert rms > 0.05                                   # loud window
+        assert start_s < 8 * mix.sec_per_bar(bpm)           # not in the tail
+        assert loop.shape == (8 * bar, 2)
+    finally:
+        os.unlink(path)
+
+
+def test_four_on_floor_detects_kick_patterns():
+    """4-on-the-floor = a low-band transient on every beat; a broken kick
+    (1 and 3 only) or backbeat snares must not read as four-on-the-floor."""
+    bpm = 126.0
+    sr = mix.SR
+    beat = int(60.0 / bpm * sr)
+    bar = 4 * beat
+    t = np.arange(beat) / sr
+    kick = np.exp(-t * 30) * np.sin(2 * np.pi * 90 * t)
+    four = np.zeros((bar, 2))
+    for i in range(0, bar, beat):
+        four[i:i + beat] += kick[:, None]
+    broken = np.zeros((bar, 2))                       # kick on beats 1, 3
+    for i in (0, 2 * beat):
+        broken[i:i + beat] += kick[:, None]
+    # backbeat snares on 2, 4 (mid/high transient, no low-band kick)
+    snare = np.exp(-t * 60) * np.sin(2 * np.pi * 2000 * t)
+    backbeat = four.copy()
+    for i in (beat, 3 * beat):
+        backbeat[i:i + beat] += snare[:, None]
+    assert mix.four_on_floor(four, bpm)
+    assert not mix.four_on_floor(broken, bpm)
+    assert not mix.four_on_floor(backbeat, bpm)
+
+
+def test_fx_schedules_and_applies_without_crashing():
+    """fx() end-to-end on a tiny synthetic mix: event scheduling (incl. the
+    low-cut tease) must not crash and must preserve length + finiteness."""
+    import types
+    import fx
+    bpm = 126.0
+    sr = mix.SR
+    beat = int(60.0 / bpm * sr)
+    bar = 4 * beat
+    t = np.arange(beat) / sr
+    kick = np.exp(-t * 30) * np.sin(2 * np.pi * 90 * t)
+    loop = np.zeros((8 * bar, 2))
+    for i in range(0, 8 * bar, beat):
+        loop[i:i + beat] += kick[:, None]
+    loop = mix.rms_normalize(loop, -18.0)
+    slot = types.SimpleNamespace(camelot="8A", loop_bars=8, tiled_bars=None)
+    loops = [np.tile(loop, (2, 1)), np.tile(loop, (2, 1))]  # two 16-bar grooves
+    bpms = [bpm, bpm]
+    y = np.concatenate(loops)  # fx only needs a timeline, not a real blend
+    y2 = fx.fx(y.copy(), loops, bpms, [slot, slot], xfade_bars=4, seed=42)
+    assert y2.shape == y.shape
+    assert np.isfinite(y2).all()
+    # the four-on-floor kick pattern must make at least one low-cut candidate
+    assert mix.four_on_floor(loop, bpm)
+
+
+def test_deforum_timeline_from_minimix_sidecar():
+    """A render.py mini-mix sidecar (slots as asdict + plays/actual_seconds)
+    must parse into a deforum timeline: per-slot segments, monotonic starts,
+    non-empty visual prompts, within the actual duration."""
+    import json
+    import tempfile
+    import deforum
+    slots = [{
+        "index": i, "gene_id": 0,
+        "gene_text": "deep house, mellow pads, deep bassline",
+        "bpm": 120.0, "key": "8A", "camelot": "8A",
+        "seed": 1 + i, "gen_seconds": 22.0, "loop_bars": 8,
+        "prev_seed": None, "path": "x.flac", "tiled_bars": None,
+        "strength": 0.5, "first_beat_s": 0.1,
+    } for i in range(4)]
+    d = {"path": "mini.flac", "minutes": 1.0, "actual_seconds": 60.0,
+         "bpm": 120.0, "loop_bars": 8, "xfade_bars": 4, "plays": 2,
+         "steps": 8, "seed": 7, "slots": slots}
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+        p = f.name
+        f.write(json.dumps(d).encode())
+    try:
+        tl = deforum.build_timeline(p)
+        assert tl["plays"] == 2
+        assert len(tl["segments"]) == 4
+        starts = [s["t_start"] for s in tl["segments"]]
+        assert all(b >= a for a, b in zip(starts, starts[1:]))
+        assert all(s["prompt"] for s in tl["segments"])
+        assert tl["segments"][-1]["t_end"] <= 60.0 + 1e-6
+    finally:
+        os.unlink(p)
+
+
+def test_gpu_load_lock_serializes_across_processes():
+    """The GPU load lock must be cross-process: a second acquirer blocks
+    until the first releases (fcntl flock). This is what stops a deforum
+    load from racing an SA3 mix load and OOM-ing it."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    import vram
+    lock = str(Path(vram.__file__).parent / ".gpu-load.lock")
+    code = ("import fcntl,sys; f=open(sys.argv[1],'w'); "
+            "fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB); print('got')")
+    with vram.gpu_load_lock():
+        r = subprocess.run([sys.executable, "-c", code, lock],
+                           capture_output=True)
+        assert r.returncode != 0  # blocked while the test process holds it
+    r = subprocess.run([sys.executable, "-c", code, lock], capture_output=True)
+    assert r.returncode == 0      # acquired once released
+    assert b"got" in r.stdout
+
+
+def test_deforum_visual_scene_injected_into_all_segments():
+    """Visual mode with a scene uses it for every segment (the LLM scene is
+    resolved once per video in main(); build_timeline just distributes it)."""
+    import json
+    import tempfile
+    import deforum
+    slots = [{
+        "index": i, "gene_id": 0, "gene_text": "deep house, mellow pads",
+        "bpm": 120.0, "key": "8A", "camelot": "8A",
+        "seed": 1 + i, "gen_seconds": 22.0, "loop_bars": 8,
+        "prev_seed": None, "path": "x.flac", "tiled_bars": None,
+        "strength": 0.5, "first_beat_s": 0.1,
+    } for i in range(3)]
+    d = {"path": "mini.flac", "minutes": 1.0, "actual_seconds": 60.0,
+         "bpm": 120.0, "loop_bars": 8, "xfade_bars": 4, "plays": 2,
+         "steps": 8, "seed": 7, "name": "Neon Reverie", "slots": slots}
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+        p = f.name
+        f.write(json.dumps(d).encode())
+    try:
+        tl = deforum.build_timeline(p, mode="visual", scene="a neon underpass in the rain")
+        assert tl["name"] == "Neon Reverie"
+        assert all(s["prompt"] == "a neon underpass in the rain"
+                   for s in tl["segments"])
+        # clauses mode is untouched by the scene param
+        tl2 = deforum.build_timeline(p, mode="clauses", scene="ignored")
+        assert all("neon underpass" not in s["prompt"] for s in tl2["segments"])
+    finally:
+        os.unlink(p)

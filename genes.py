@@ -62,22 +62,33 @@ def pick_trial(gene_list, rng, contains=None):
 
 
 def crossover(a, b, rng, gid):
-    """Child text: head clauses of A + tail clauses of B (comma-spliced).
+    """Child text: head clauses of one parent + tail clauses of the other
+    (comma-spliced; which parent is the head is random, so both styles
+    propagate and frequencies shift naturally). The head clause is always a
+    parent's style label, and both parents always contribute, so no clones
+    and no style-less children.
     BPM range: midpoint of the parents'."""
     ca = a["text"].split(", ")
     cb = b["text"].split(", ")
-    ka, kb = rng.randint(0, len(ca)), rng.randint(0, len(cb))
-    text = ", ".join(dict.fromkeys(ca[:ka] + cb[kb:]))  # dedup, keep order
+    head, tail = (ca, cb) if rng.random() < 0.5 else (cb, ca)
+    ka = rng.randint(1, len(head))       # head clause (style) always kept
+    kb = rng.randint(0, len(tail) - 1)   # tail always contributes >= 1 clause
+    text = ", ".join(dict.fromkeys(head[:ka] + tail[kb:]))  # dedup, keep order
     lo = (a["bpm_lo"] + b["bpm_lo"]) // 2
     hi = (a["bpm_hi"] + b["bpm_hi"]) // 2
     return _gene(text, lo, hi, gid)
 
 
 def mutate(text, rng):
-    """Replace one clause with a random genre name from genres.txt."""
+    """Replace one clause (never the head/style clause) with a random genre
+    name from genres.txt. The head clause is the style label -- mutation must
+    not erase it, else the visual world mapping (and --style filter) loses its
+    anchor. Crossover still shifts style frequencies naturally."""
     genres = GENRES_FILE.read_text().splitlines()
     clauses = text.split(", ")
-    clauses[rng.randrange(len(clauses))] = rng.choice(genres)
+    if len(clauses) < 2:
+        return text  # nothing mutable without touching the style head
+    clauses[rng.randrange(1, len(clauses))] = rng.choice(genres)
     return ", ".join(clauses)
 
 

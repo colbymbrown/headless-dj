@@ -24,6 +24,14 @@ def test_crossover_joins_parent_clauses():
     assert clauses & set(genes[0]["text"].split(", "))   # has a head from A
     assert clauses & set(genes[1]["text"].split(", "))   # and a tail from B
     assert child["bpm_lo"] == (genes[0]["bpm_lo"] + genes[1]["bpm_lo"]) // 2
+    # head/style clause always from a parent's head; both parents contribute
+    # (no clones, no style-less children) whichever way the splice goes
+    heads = {g["text"].split(", ")[0] for g in genes[:2]}
+    for _ in range(200):
+        c = G.crossover(genes[0], genes[1], rng, 99)
+        cl = c["text"].split(", ")
+        assert cl[0] in heads, c
+        assert c["text"] not in (genes[0]["text"], genes[1]["text"]), c
 
 
 def test_mutate_swaps_a_clause_for_a_genre():
@@ -38,6 +46,11 @@ def test_mutate_swaps_a_clause_for_a_genre():
     assert changed[0][0] != changed[0][1]
     assert any(g in changed[0][1] and g not in changed[0][0]
                for g in genres), changed
+    # head/style clause is never mutated
+    for _ in range(200):
+        assert G.mutate(text, rng).split(", ")[0] == "deep house"
+    # single-clause gene: nothing mutable, returned unchanged
+    assert G.mutate("techno", rng) == "techno"
 
 
 def test_pick_trial_is_random_and_respects_filter():
