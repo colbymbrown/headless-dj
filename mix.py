@@ -889,3 +889,39 @@ def finalize(y, peak=0.89):
     """Peak-normalize the finished mix to about -1 dBFS."""
     p = np.abs(y).max()
     return y * (peak / p) if p > 0 else y
+
+def roll_sealed_to_parent(parent, raw, sr, bpm, loop_bars, align_tol=0.06):
+    """Rotate a sealed (circular) loop onto its parent's downbeat.
+
+    The seal is an SA3 re-render at init_noise_level 0.4: it comes back off
+    the parent's downbeat, and build_mix used to trust sealed loops as-is
+    (align=False, t=0 cut), so a chain's grooves drifted apart (measured on
+    g10-01: -128 ms at slot 3, -569 ms at slot 6).  A sealed loop is
+    circular, so np.roll keeps the seam seamless -- unlike a crop, which
+    would chop real audio off the head.
+
+    The onset correlation (_chain_start) is ambiguous at the eighth-note
+    level (the onset pulse repeats every 0.25 s at 120 BPM), so the beat
+    parity is then checked with the backbeat test and an odd-beat slip is
+    rolled out; a half-bar tie cannot be resolved and is left alone.
+    Returns (rolled_array, info) with info["sealed_roll_ms"] and
+    info["sealed_roll_err_ms"] (the _chain_start residual, ms).
+    """
+    rot, rerr = _chain_start(parent, raw, sr, bpm, loop_bars)
+    rolled = np.roll(raw, -int(rot), axis=0) if rot else raw
+    info = {"sealed_roll_ms": round(rot * 1000.0 / sr, 1)}
+    if rerr is not None:
+        info["sealed_roll_err_ms"] = round(float(rerr) * 1000.0, 1)
+    try:
+        pc, _ = _backbeat_phase(rolled, bpm, sr)
+        pp, _ = _backbeat_phase(parent, bpm, sr)
+        off = (pc - pp) % 4
+        if off in (1, 3):
+            beat = int(round(60.0 / bpm * sr))
+            rolled = np.roll(rolled, -off * beat, axis=0)
+            info["parity_fix_beats"] = off
+            info["sealed_roll_ms"] = round(
+                info["sealed_roll_ms"] + off * beat * 1000.0 / sr, 1)
+    except Exception:  # noqa: BLE001
+        pass
+    return rolled.astype(np.float32, copy=False), info

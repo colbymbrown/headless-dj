@@ -638,15 +638,31 @@ def build_mix(slots, args, out_path):
             align = "onset" if args.onset_trim else False
         else:
             align = True
-        # sealed renders are trusted as-is (see _seal): t=0 cut only
+        # Sealed renders are cut at t=0 (the seal owns the seam), but the
+        # seal is an SA3 re-render at 0.4 init noise: it can come back off the
+        # parent's downbeat, and trusting it blind let the grooves drift apart
+        # (g10-01: -128 ms at slot 3, -569 ms at slot 6 against the chain).
+        # A sealed loop is circular, so rotating it onto the parent's downbeat
+        # costs nothing and keeps the seam seamless.
+        roll = {}
         if is_sealed(s.path):
             align = False
+            if prev_prepared is not None and not args.no_align:
+                raw, roll = mix.roll_sealed_to_parent(
+                    prev_prepared, raw, sr, s.bpm, args.loop_bars)
+                rerr = roll.get("sealed_roll_err_ms")
+                if rerr is not None and abs(rerr) > 1000.0 * getattr(
+                        args, "align_tol", 0.06):
+                    print(f"  ! [{s.index}] sealed loop still {abs(rerr):.0f} "
+                          f"ms off its parent's downbeat after roll",
+                          flush=True)
         loop, info = mix.prepare_loop(raw, sr, s.bpm, args.loop_bars,
                                       stretch=not args.no_stretch and align is not False,
                                       align=align,
                                       align_ref=prev_prepared if align is True else None,
                                       max_silence=args.max_silence,
                                       max_dip=args.max_dip)
+        info.update(roll)
         prev_prepared = loop  # single-copy: chain-alignment reference for the next loop
         s.tiled_bars = info.get("tiled_bars")  # drives fx seam markers
         loop = np.tile(loop, (args.plays, 1))  # play each groove `plays` times before the blend
@@ -656,9 +672,14 @@ def build_mix(slots, args, out_path):
         report.append({**asdict(s), **{k: (None if v is None else round(float(v), 4))
                                        for k, v in info.items()}})
         det = info["detected_bpm"]
+        roll_txt = ""
+        if roll:
+            roll_txt = f"  rolled {roll['sealed_roll_ms']:+.0f} ms"
+            if "sealed_roll_err_ms" in roll:
+                roll_txt += f" (err {roll['sealed_roll_err_ms']:+.0f} ms)"
         print(f"  [{s.index:3d}] {s.camelot:>3} {s.bpm:6.2f} BPM  "
               f"detected {round(det, 2) if det else 'n/a':>6}  "
-              f"rate {info['stretch_rate']:.4f}", flush=True)
+              f"rate {info['stretch_rate']:.4f}{roll_txt}", flush=True)
 
     contrast = None
     ct_mode = getattr(args, "contrast_transitions", "reverb")
