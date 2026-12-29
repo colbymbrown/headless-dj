@@ -50,30 +50,31 @@ def slot_prompt(sl, mode="clauses"):
     return gene
 
 
-# Visual scene: the Apertus LLM expands the track title into a scene
-# description. CommonCanvas responds to plain image captions, not music
-# jargon, so one vivid scene per video beats the old hard-coded
-# world/motif/palette translation. Resolved once in main(); every segment
-# shares it so the img2img chain drifts one coherent scene.
+# Visual scene: the garden's LLM (the E4B listener, via wiki.llm_post)
+# expands the track title into a scene description. CommonCanvas responds to
+# plain image captions, not music jargon, so one vivid scene per video beats
+# the old hard-coded world/motif/palette translation. Resolved once in
+# main(); every segment shares it so the img2img chain drifts one coherent
+# scene.
 
 def scene_prompt(name, gene=None):
     """One vivid scene description for the video, or a bland fallback if the
     LLM is unreachable."""
     subject = (name or gene or "an abstract musical landscape").strip()
     try:
-        r = requests.post(wiki.LMSTUDIO_URL, json={
-            "model": wiki.LMSTUDIO_MODEL,
-            "messages": [
-                {"role": "system", "content": "You write visual scene "
-                 "descriptions for AI-generated music videos. Given a track "
-                 "title, reply with ONLY a vivid one-sentence description of "
-                 "a visual scene that fits the music: no quotes, no title, "
-                 "no explanation."},
-                {"role": "user", "content": subject},
-            ],
-            "max_tokens": 80, "temperature": 0.9,
-        }, timeout=30)
-        r.raise_for_status()
+        import listen  # music-garden: starts/stops the E4B server on demand
+        with listen.running():
+            r = wiki.llm_post({
+                "messages": [
+                    {"role": "system", "content": "You write visual scene "
+                     "descriptions for AI-generated music videos. Given a "
+                     "track title, reply with ONLY a vivid one-sentence "
+                     "description of a visual scene that fits the music: no "
+                     "quotes, no title, no explanation."},
+                    {"role": "user", "content": subject},
+                ],
+                "max_tokens": 80, "temperature": 0.9,
+            })
         scene = r.json()["choices"][0]["message"]["content"].strip()
         if scene:
             return scene
