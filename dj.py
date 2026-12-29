@@ -698,7 +698,6 @@ def build_mix(slots, args, out_path):
             print(f"contrast transitions: none ({rng_txt})", flush=True)
     y = mix.assemble(loops, bpms, args.xfade_bars, contrast=contrast,
                      seed=getattr(args, "seed", None))
-    y = mix.fade_edges(y, SR, bpms[0], args.fade_bars, args.fade_bars)
     y = mix.finalize(y)
     if not getattr(args, "no_fx", False):
         import fx
@@ -732,6 +731,15 @@ def build_mix(slots, args, out_path):
         y = fx.master(y, SR, cfg=mcfg)
     elif args.lowcut > 0:
         y = mix.band_limit(y, SR, args.lowcut or None, None, shelf_hz=0)
+    # Fades go on last: the master measures loudness and sets the ceiling on
+    # the full-length programme, and the pre-fade copy is what a crossover
+    # seed needs -- _beat_window cuts a parent at its first downbeat, which
+    # is inside the 8-bar fade-in on the finished track (g10-01's seed was
+    # cut at 0.6 s of one parent and 10.9 s of the other for that reason).
+    if getattr(args, "prefade", False):
+        pf = Path(out_path).with_name(Path(out_path).stem + ".nofade.flac")
+        sf.write(str(pf), y, SR)
+    y = mix.fade_edges(y, SR, bpms[0], args.fade_bars, args.fade_bars)
     sf.write(out_path, y, SR)
     return y, report
 
