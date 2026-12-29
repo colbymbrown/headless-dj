@@ -103,6 +103,11 @@ CAMELOT = {
 }
 
 
+class UnsafeMix(RuntimeError):
+    """The mastered mix failed the loudness / ear-safety spec and was not
+    written (the caller keeps the previous mix)."""
+
+
 @dataclass
 class Slot:
     index: int
@@ -736,10 +741,23 @@ def build_mix(slots, args, out_path):
     # seed needs -- _beat_window cuts a parent at its first downbeat, which
     # is inside the 8-bar fade-in on the finished track (g10-01's seed was
     # cut at 0.6 s of one parent and 10.9 s of the other for that reason).
+    y_pre = y
+    y = mix.fade_edges(y, SR, bpms[0], args.fade_bars, args.fade_bars)
+    # Ear-safety gate: the slot gates (silence, intro, groove balance, dead
+    # bar, dip, tempo, downbeat) can be violated and the surviving slots are
+    # still assembled so the failure can be heard -- but not when the mix
+    # itself breaks the loudness/safety spec: that one is never written.
+    # Checked on the faded audio, i.e. exactly what would be saved.
+    if not getattr(args, "no_safety", False):
+        import audio_metrics as am
+        m = am.analyze(y, SR)
+        bad = am.safety_check(m)
+        if bad:
+            raise UnsafeMix("mix failed the loudness/safety spec: "
+                            + "; ".join(bad))
     if getattr(args, "prefade", False):
         pf = Path(out_path).with_name(Path(out_path).stem + ".nofade.flac")
-        sf.write(str(pf), y, SR)
-    y = mix.fade_edges(y, SR, bpms[0], args.fade_bars, args.fade_bars)
+        sf.write(str(pf), y_pre, SR)
     sf.write(out_path, y, SR)
     return y, report
 
@@ -854,6 +872,9 @@ def main():
                          "this mix's own noise levels (see "
                          "contrast_from_noise -- the StrengthController drifts "
                          "too far for a fixed number)")
+    ap.add_argument("--no-safety", action="store_true",
+                    help="write the mix even if it fails the loudness/safety "
+                         "spec (the ear-safety gate in build_mix)")
     ap.add_argument("--no-fx", action="store_true",
                     help="disable the post-render DJ effects + master pass "
                          "(fx is ON by default; see fx.py)")
@@ -935,7 +956,10 @@ def main():
         print("no usable slots; nothing to blend", flush=True)
         return
     print("blending...")
-    y, report = build_mix(slots, args, out_path)
+    try:
+        y, report = build_mix(slots, args, out_path)
+    except UnsafeMix as e:
+        raise SystemExit(f"{e} (not written; pass --no-safety to override)")
     dur = len(y) / SR
     sidecar = out_path.with_suffix(".json")
     sidecar.write_text(json.dumps({

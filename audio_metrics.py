@@ -362,8 +362,11 @@ def analyze(y, sr, with_resonance=True):
     return m
 
 
-def check(m, targets=None):
-    """Return a list of human-readable failures (empty == inside spec)."""
+def check(m, targets=None, safety_only=False):
+    """Return a list of human-readable failures (empty == inside spec).
+
+    safety_only: skip the 8-16 kHz 'air' criterion -- it is tonal taste, not
+    an ear-safety limit, and a short/partial mix trips it harmlessly."""
     t = dict(TARGETS, **(targets or {}))
     bad = []
     if abs(m["integrated_lufs"] - t["lufs_target"]) > t["lufs_tol"]:
@@ -383,7 +386,7 @@ def check(m, targets=None):
     if m["loud_band_excess"] > t["loud_band_excess_max"]:
         bad.append(f"2-6 kHz band +{m['loud_band_excess']} dB over mids "
                    f"(> {t['loud_band_excess_max']})")
-    if m["air_rel_db"] < t["air_min_rel"]:
+    if not safety_only and m["air_rel_db"] < t["air_min_rel"]:
         bad.append(f"8-16 kHz {m['air_rel_db']} dB rel total (< {t['air_min_rel']})")
     res = m.get("resonance")
     if res and res["persistent_s"] > 0 and \
@@ -392,6 +395,13 @@ def check(m, targets=None):
                    f"@ {res['persistent_hz']:.0f} Hz for {res['persistent_s']:.0f}s "
                    f"(> {t['resonance_max_db']})")
     return bad
+
+
+def safety_check(m, targets=None):
+    """check() limited to the loudness / ear-safety criteria: level, true
+    peak, short-term max, PLR, kurtosis, the 2-6 kHz band excess and a
+    persistent resonance.  A mix that fails this is not written."""
+    return check(m, targets=targets, safety_only=True)
 
 
 def analyze_file(path, with_resonance=True):
