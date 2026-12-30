@@ -360,6 +360,18 @@ def _seal(model, loop, slot, args, loops_dir):
                 and not mix.has_dead_bar(y, SR, slot.bpm)
                 and mix.longest_dip(y, SR) <= args.max_dip
                 and tempo_ok):
+            # the seal is a second diffusion pass: it can come back off the
+            # prepared loop's beat (measured: sealed-vs-prepared shifts of
+            # 0..-325 ms on the g10-01 slots).  This is where the loop audio
+            # is final, so put it back on the parent's pulse -- one folded-
+            # phase measurement, one roll, skipped when the pulse is unclear.
+            y, sh, cc, cr = mix.align_loop_to_reference(y, loop, SR, slot.bpm)
+            if sh:
+                print(f"  [{slot.index}] seal rolled {sh * 1000:+.0f} ms onto "
+                      f"the parent's beat (conf {cc:.1f}/{cr:.1f})", flush=True)
+            elif cc < 3.0 or cr < 3.0:
+                print(f"  ! [{slot.index}] seal pulse unclear (conf "
+                      f"{cc:.1f}/{cr:.1f}); phase left as is", flush=True)
             sf.write(spath, y, SR)
             slot.path = str(spath)
             return True
@@ -643,24 +655,12 @@ def build_mix(slots, args, out_path):
             align = "onset" if args.onset_trim else False
         else:
             align = True
-        # Sealed renders are cut at t=0 (the seal owns the seam), but the
-        # seal is an SA3 re-render at 0.4 init noise: it can come back off the
-        # parent's downbeat, and trusting it blind let the grooves drift apart
-        # (g10-01: -128 ms at slot 3, -569 ms at slot 6 against the chain).
-        # A sealed loop is circular, so rotating it onto the parent's downbeat
-        # costs nothing and keeps the seam seamless.
+        # Sealed renders are cut at t=0 (the seal owns the seam); their beat
+        # phase was corrected once, at seal time, against the prepared loop
+        # the chain aligned (mix.align_loop_to_reference).
         roll = {}
         if is_sealed(s.path):
             align = False
-            if prev_prepared is not None and not args.no_align:
-                raw, roll = mix.roll_sealed_to_parent(
-                    prev_prepared, raw, sr, s.bpm, args.loop_bars)
-                rerr = roll.get("sealed_roll_err_ms")
-                if rerr is not None and abs(rerr) > 1000.0 * getattr(
-                        args, "align_tol", 0.06):
-                    print(f"  ! [{s.index}] sealed loop still {abs(rerr):.0f} "
-                          f"ms off its parent's downbeat after roll",
-                          flush=True)
         loop, info = mix.prepare_loop(raw, sr, s.bpm, args.loop_bars,
                                       stretch=not args.no_stretch and align is not False,
                                       align=align,

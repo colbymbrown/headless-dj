@@ -434,51 +434,9 @@ def prepare_loop(raw, sr, target_bpm, loop_bars, stretch=True, align=True,
             tiled = bars
             break
 
-    # downbeat fix: the img2img output's groove can sit up to half a beat off
-    # the parent's grid and a crop cannot fix a negative offset -- rotate the
-    # (periodic) loop instead so the downbeat lands on sample 0.
-    align_shift = 0.0
-    if align_err is not None and abs(align_err) > 0.002 and align_ref is not None:
-        # try the rotation both ways and keep the one with the smaller
-        # residual: the onset cross-correlation is multi-modal and the sign
-        # convention of the lag is not reliable at every candidate position
-        base = float(align_err)
-        best_abs, best_out, best_shift, best_err = abs(base), out, 0.0, base
-        for sign in (1, -1):
-            sh = int(round(base * sr)) * sign
-            if sh == 0:
-                continue
-            cand = np.roll(out, sh, axis=0).astype(np.float32)
-            try:
-                e = float(_blend_lag(align_ref, cand, sr, target_bpm))
-            except Exception:  # noqa: BLE001
-                continue
-            if abs(e) < best_abs:
-                best_abs, best_out, best_shift, best_err = abs(e), cand, sh / sr, e
-        out, align_shift, align_err = best_out, round(best_shift, 4), best_err
-
-    # bar phase: beat-level alignment cannot tell which beat of four is beat 1
-    # (a four-on-the-floor kick looks identical on every beat).  Use the
-    # backbeat (mid-band snare/clap on 2 & 4) when it is unambiguous, and
-    # rotate the loop so that beat 1 lands on sample 0.
-    bar_phase, bar_margin, bar_shift = 0, 0.0, 0.0
-    if align is True:
-        try:
-            bar_phase, bar_margin = _backbeat_phase(out, target_bpm, sr)
-        except Exception:  # noqa: BLE001
-            bar_phase, bar_margin = 0, 0.0
-        if bar_phase and bar_margin >= 0.15:
-            bs = int(round(60.0 / target_bpm * sr))
-            bar_shift = round(bar_phase * bs / sr, 4)
-            out = np.roll(out, -bar_phase * bs, axis=0).astype(np.float32)
-
     return out.astype(np.float32), {
         "detected_bpm": det_bpm,
         "align_error_s": (None if align_err is None else round(align_err, 4)),
-        "align_shift_s": round(align_shift, 4),
-        "bar_phase": int(bar_phase),
-        "bar_margin": round(float(bar_margin), 3),
-        "bar_shift_s": bar_shift,
         "stretch_rate": rate,
         "stretched": used_stretch,
         "first_beat_s": round(start / sr, 3),
@@ -890,38 +848,51 @@ def finalize(y, peak=0.89):
     p = np.abs(y).max()
     return y * (peak / p) if p > 0 else y
 
-def roll_sealed_to_parent(parent, raw, sr, bpm, loop_bars, align_tol=0.06):
-    """Rotate a sealed (circular) loop onto its parent's downbeat.
 
-    The seal is an SA3 re-render at init_noise_level 0.4: it comes back off
-    the parent's downbeat, and build_mix used to trust sealed loops as-is
-    (align=False, t=0 cut), so a chain's grooves drifted apart (measured on
-    g10-01: -128 ms at slot 3, -569 ms at slot 6).  A sealed loop is
-    circular, so np.roll keeps the seam seamless -- unlike a crop, which
-    would chop real audio off the head.
+def folded_phase(loop, sr, bpm, hop=128, nbins=200):
+    """Beat phase of a loop's onset pulse: where the strongest onset sits
+    inside one beat, measured by folding the whole loop's onset envelope
+    over the beat period.  Returns (phase_s in [0, beat), confidence);
+    confidence is the folded profile's peak in standard deviations above
+    its mean -- below ~3 there is no clear pulse.
 
-    The onset correlation (_chain_start) is ambiguous at the eighth-note
-    level (the onset pulse repeats every 0.25 s at 120 BPM), so the beat
-    parity is then checked with the backbeat test and an odd-beat slip is
-    rolled out; a half-bar tie cannot be resolved and is left alone.
-    Returns (rolled_array, info) with info["sealed_roll_ms"] and
-    info["sealed_roll_err_ms"] (the _chain_start residual, ms).
-    """
-    rot, rerr = _chain_start(parent, raw, sr, bpm, loop_bars)
-    rolled = np.roll(raw, -int(rot), axis=0) if rot else raw
-    info = {"sealed_roll_ms": round(rot * 1000.0 / sr, 1)}
-    if rerr is not None:
-        info["sealed_roll_err_ms"] = round(float(rerr) * 1000.0, 1)
-    try:
-        pc, _ = _backbeat_phase(rolled, bpm, sr)
-        pp, _ = _backbeat_phase(parent, bpm, sr)
-        off = (pc - pp) % 4
-        if off in (1, 3):
-            beat = int(round(60.0 / bpm * sr))
-            rolled = np.roll(rolled, -off * beat, axis=0)
-            info["parity_fix_beats"] = off
-            info["sealed_roll_ms"] = round(
-                info["sealed_roll_ms"] + off * beat * 1000.0 / sr, 1)
-    except Exception:  # noqa: BLE001
-        pass
-    return rolled.astype(np.float32, copy=False), info
+    Unlike the onset cross-correlation (_chain_start / _blend_lag), which
+    is ambiguous an eighth note apart on a steady pulse (measured: top two
+    lags 232 vs 488 ms on the g10-01 loops), folding uses every bar at once
+    and yields one unambiguous phase."""
+    import librosa
+    x = _mono(np.asarray(loop, dtype=np.float32))
+    env = librosa.onset.onset_strength(y=x, sr=sr, hop_length=hop)
+    period = 60.0 / float(bpm)
+    ph = (np.arange(len(env)) * hop / sr % period) / period
+    idx = np.minimum((ph * nbins).astype(int), nbins - 1)
+    counts = np.bincount(idx, minlength=nbins)
+    prof = np.bincount(idx, weights=env, minlength=nbins) / np.maximum(counts, 1)
+    k = int(np.argmax(prof))
+    a, b, c = prof[(k - 1) % nbins], prof[k], prof[(k + 1) % nbins]
+    den = a - 2.0 * b + c
+    d = (a - c) / (2.0 * den) if den else 0.0
+    phase = ((k + d + 0.5) % nbins) / nbins * period
+    conf = float((prof[k] - prof.mean()) / (prof.std() + 1e-12))
+    return float(phase), conf
+
+
+def align_loop_to_reference(child, ref, sr, bpm, min_conf=3.0):
+    """Rotate a circular loop so its beat pulse sits where the reference's
+    does -- one deterministic correction, meant for the point where the
+    audio is final (the sealed loop, measured against the prepared loop the
+    chain aligned).  Both phases are measured with folded_phase(); if
+    either has no clear pulse the loop is left untouched and reported.
+
+    Returns (loop, shift_s, conf_child, conf_ref); shift_s is the roll
+    applied (+-half a beat)."""
+    pc, cc = folded_phase(child, sr, bpm)
+    pr, cr = folded_phase(ref, sr, bpm)
+    if cc < min_conf or cr < min_conf:
+        return child, 0.0, cc, cr
+    period = 60.0 / float(bpm)
+    shift = (pc - pr + period / 2.0) % period - period / 2.0
+    if abs(shift) < 0.002:
+        return child, 0.0, cc, cr
+    rolled = np.roll(child, -int(round(shift * sr)), axis=0)
+    return rolled.astype(np.float32, copy=False), float(shift), cc, cr
