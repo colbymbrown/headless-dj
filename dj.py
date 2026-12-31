@@ -456,6 +456,25 @@ def generate_slot(model, slot, args, loops_dir, prev_prepared=None):
                                       max_dip=args.max_dip,
                                       align=False if sealed else True,
                                       align_ref=None if sealed else prev_prepared)
+        # Beat alignment: the old gate read _chain_start's _blend_lag
+        # residual, which is ambiguous an eighth note apart and pinned at
+        # +-half a beat -- it killed e01-g12-02 (5/5 attempts "downbeat off
+        # 189-193 ms", exactly half a beat at 155.1 BPM, with no real error to
+        # report).  Now: measure the beat phase with the folded estimator (one
+        # unambiguous phase, the same one the seal uses) and roll the loop
+        # onto the parent's pulse; when the pulse is unclear, leave it alone
+        # rather than reject.
+        if not sealed and prev_prepared is not None:
+            loop, br, cc, cr = mix.align_loop_to_reference(
+                loop, prev_prepared, SR, slot.bpm)
+            if br:
+                info["beat_roll_s"] = round(br, 4)
+                print(f"  [{slot.index}] rolled {br * 1000:+.0f} ms onto the "
+                      f"parent's beat (conf {cc:.1f}/{cr:.1f})", flush=True)
+            elif cc < 3.0 or cr < 3.0:
+                print(f"  [{slot.index}] beat pulse unclear (conf "
+                      f"{cc:.1f}/{cr:.1f}); leaving the phase as is",
+                      flush=True)
         frac = mix.silence_fraction(loop, SR)
         intro = info.get("first_beat_s") or 0.0
         bal = mix.groove_balance(loop, SR, slot.bpm, args.loop_bars)
@@ -471,14 +490,9 @@ def generate_slot(model, slot, args, loops_dir, prev_prepared=None):
         tempo_tol = getattr(args, "tempo_tol", 0.05)
         tempo_bad = (not sealed and det is not None
                      and abs(float(det) - slot.bpm) > tempo_tol * slot.bpm)
-        # downbeat alignment residual: a hard cut has no crossfade to hide it
-        aerr = info.get("align_error_s")
-        align_tol = getattr(args, "align_tol", 0.06)
-        align_bad = (not sealed and aerr is not None
-                     and abs(float(aerr)) > align_tol)
         if frac <= args.max_silence and intro <= args.max_intro \
-                and not bal_bad and not dead and not dip_bad and not tempo_bad \
-                and not align_bad:
+                and not bal_bad and not dead and not dip_bad \
+                and not tempo_bad:
             if fresh and noise_used is not None:
                 slot.noise_level = noise_used
             if not args.no_seal:
@@ -493,8 +507,6 @@ def generate_slot(model, slot, args, loops_dir, prev_prepared=None):
         reasons = []
         if tempo_bad:
             reasons.append(f"tempo {float(det):.1f} vs {slot.bpm:.1f}")
-        if align_bad:
-            reasons.append(f"downbeat off {abs(float(aerr)) * 1000:.0f} ms")
         if intro > args.max_intro:
             reasons.append(f"{intro:.1f}s kickless intro")
         if frac > args.max_silence:
